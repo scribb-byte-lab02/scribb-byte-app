@@ -1,0 +1,73 @@
+# Runs when a GitHub Release is published (e.g. v1.4.0), after approval on "production".
+# Does NOT rebuild: takes the exact image QA was running at the release commit,
+# adds the release version as a tag in ECR, and updates the prod Kustomize overlay
+# so Argo CD deploys it to prod.
+
+name: Image promote (prod)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:   # redeploy / roll back: pick a tag in "Use workflow from"
+
+env:
+  ECR_REPOSITORY: scribb-byte
+  IMAGE_NAME: app
+  QA_KUSTOMIZATION: deploy/overlays/qa/kustomization.yaml
+  PROD_KUSTOMIZATION: deploy/overlays/prod/kustomization.yaml
+
+permissions:
+  id-token: write
+  contents: write
+
+concurrency: image-prod
+
+jobs:
+  promote:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      # Check out main (to commit to it), with full history (to read the release commit)
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Find the image QA was running at this release
+        id: qa
+        run: |
+          tag=$(git show "${GITHUB_SHA}:${QA_KUSTOMIZATION}" | yq '.images[] | select(.name == strenv(IMAGE_NAME)) | .newTag')
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "::error::No image tag for '$IMAGE_NAME' in $QA_KUSTOMIZATION at this release."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID_SHARED }}:role/github-ecr-push
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Tag the image with the release version (no rebuild)
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          QA_TAG: ${{ steps.qa.outputs.tag }}
+          VERSION: ${{ github.ref_name }}
+        run: docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE:$QA_TAG"
+
+      - name: Point prod at the release image
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          yq -i '(.images[] | select(.name == strenv(IMAGE_NAME))) |= (.newName = strenv(IMAGE) | .newTag = strenv(VERSION))' "$PROD_KUSTOMIZATION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "prod: deploy image ${VERSION}"
+          for i in 1 2 3; do git pull --rebase && git push && break; sleep 5; done
