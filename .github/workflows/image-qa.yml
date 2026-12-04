@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
 
 env:
-  ECR_REPOSITORY: scribb-byte                                    # ECR repository name
+  ECR_REPOSITORY: demo-app                                    # ECR repository name
   BUILD_CONTEXT: .                                               # folder with the Dockerfile
   IMAGE_NAME: app                                                # image name in your Kubernetes manifests
   MANIFESTS_REPO: scribb-byte-lab02/scribb-byte-gitops           # owner/name of the manifests repo

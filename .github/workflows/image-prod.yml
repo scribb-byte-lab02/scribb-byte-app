@@ -11,7 +11,7 @@ on:
   workflow_dispatch:   # redeploy / roll back: pick a tag in "Use workflow from"
 
 env:
-  ECR_REPOSITORY: scribb-byte
+  ECR_REPOSITORY: demo-app
   IMAGE_NAME: app
   QA_KUSTOMIZATION: deploy/overlays/qa/kustomization.yaml
   PROD_KUSTOMIZATION: deploy/overlays/prod/kustomization.yaml
