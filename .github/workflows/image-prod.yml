@@ -13,8 +13,8 @@ on:
 env:
   ECR_REPOSITORY: demo-app
   IMAGE_NAME: app
-  QA_KUSTOMIZATION: deploy/overlays/qa/kustomization.yaml
-  PROD_KUSTOMIZATION: deploy/overlays/prod/kustomization.yaml
+  QA_KUSTOMIZATION: apps/demo-app/overlays/qa/kustomization.yaml
+  PROD_KUSTOMIZATION: apps/demo-app/overlays/prod/kustomization.yaml
 
 permissions:
   id-token: write

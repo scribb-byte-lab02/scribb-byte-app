@@ -22,7 +22,7 @@ env:
   BUILD_CONTEXT: .                                               # folder with the Dockerfile
   IMAGE_NAME: app                                                # image name in your Kubernetes manifests
   MANIFESTS_REPO: scribb-byte-lab02/scribb-byte-gitops           # owner/name of the manifests repo
-  KUSTOMIZATION: overlays/qa/kustomization.yaml                  # path inside the manifests repo
+  KUSTOMIZATION: apps/demo-app/overlays/qa/kustomization.yaml                  # path inside the manifests repo
 
 permissions:
   id-token: write   # OIDC login to AWS
