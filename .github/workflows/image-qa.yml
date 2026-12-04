@@ -35,6 +35,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Find the image QA was running at this release
+        id: qa
+        run: |
+          tag=$(git show "${GITHUB_SHA}:${QA_KUSTOMIZATION}" | yq '.images[] | select(.name == strenv(IMAGE_NAME)) | .newTag')
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "::error::No image tag for '$IMAGE_NAME' in $QA_KUSTOMIZATION at this release."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          
+      - run: |
+          TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "$TOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | jq '{sub, aud}'
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
