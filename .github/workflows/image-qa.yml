@@ -1,48 +1,40 @@
-# Runs when a GitHub Release is published (e.g. v1.4.0), after approval on "production".
-# Does NOT rebuild: takes the exact image QA was running at the release commit,
-# adds the release version as a tag in ECR, and updates the prod Kustomize overlay
-# so Argo CD deploys it to prod.
+# Runs when app code is merged (pushed) to main.
+# Builds the Docker image once, pushes it to the shared ECR tagged with the commit hash,
+# and updates the QA overlay in the manifests repo so Argo CD deploys it to QA.
+#
+# Needs:
+#   - repo variables AWS_REGION and AWS_ACCOUNT_ID_SHARED
+#   - repo secret MANIFESTS_DEPLOY_KEY (private half of a deploy key with write access
+#     on the manifests repo)
+#   - an IAM role named github-ecr-push in the shared account
 
-name: Image promote (prod)
+name: Image build (QA)
 
 on:
-  release:
-    types: [published]
-  workflow_dispatch:   # redeploy / roll back: pick a tag in "Use workflow from"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "infra/**"   # keep in sync with the "git log" pathspec in image-prod.yml
+  workflow_dispatch:
 
 env:
-  ECR_REPOSITORY: scribb-byte
-  IMAGE_NAME: app
-  QA_KUSTOMIZATION: deploy/overlays/qa/kustomization.yaml
-  PROD_KUSTOMIZATION: deploy/overlays/prod/kustomization.yaml
+  ECR_REPOSITORY: scribb-byte                                    # ECR repository name
+  BUILD_CONTEXT: .                                               # folder with the Dockerfile
+  IMAGE_NAME: app                                                # image name in your Kubernetes manifests
+  MANIFESTS_REPO: scribb-byte-lab02/scribb-byte-gitops           # owner/name of the manifests repo
+  KUSTOMIZATION: overlays/qa/kustomization.yaml                  # path inside the manifests repo
 
 permissions:
-  id-token: write
-  contents: write
+  id-token: write   # OIDC login to AWS
+  contents: read
 
-concurrency: image-prod
+concurrency: image-qa
 
 jobs:
-  promote:
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+  build:
     runs-on: ubuntu-latest
-    environment: production
     steps:
-      # Check out main (to commit to it), with full history (to read the release commit)
       - uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Find the image QA was running at this release
-        id: qa
-        run: |
-          tag=$(git show "${GITHUB_SHA}:${QA_KUSTOMIZATION}" | yq '.images[] | select(.name == strenv(IMAGE_NAME)) | .newTag')
-          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
-            echo "::error::No image tag for '$IMAGE_NAME' in $QA_KUSTOMIZATION at this release."
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -54,20 +46,31 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: Tag the image with the release version (no rebuild)
-        env:
-          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
-          QA_TAG: ${{ steps.qa.outputs.tag }}
-          VERSION: ${{ github.ref_name }}
-        run: docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE:$QA_TAG"
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.BUILD_CONTEXT }}
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-      - name: Point prod at the release image
+      - name: Check out the manifests repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MANIFESTS_REPO }}
+          ssh-key: ${{ secrets.MANIFESTS_DEPLOY_KEY }}
+          path: manifests
+
+      - name: Point QA at the new image
+        working-directory: manifests
         env:
           IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
-          VERSION: ${{ github.ref_name }}
+          TAG: ${{ github.sha }}
         run: |
-          yq -i '(.images[] | select(.name == strenv(IMAGE_NAME))) |= (.newName = strenv(IMAGE) | .newTag = strenv(VERSION))' "$PROD_KUSTOMIZATION"
+          yq -i '(.images[] | select(.name == strenv(IMAGE_NAME))) |= (.newName = strenv(IMAGE) | .newTag = strenv(TAG))' "$KUSTOMIZATION"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "prod: deploy image ${VERSION}"
+          git commit -am "qa: deploy ${GITHUB_REPOSITORY#*/} ${TAG:0:7}"
+          # retry in case someone else pushed in the meantime
           for i in 1 2 3; do git pull --rebase && git push && break; sleep 5; done
