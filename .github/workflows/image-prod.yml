@@ -1,24 +1,33 @@
-# Runs when a GitHub Release is published (e.g. v1.4.0), after approval on "production".
-# Does NOT rebuild: takes the exact image QA was running at the release commit,
-# adds the release version as a tag in ECR, and updates the prod Kustomize overlay
-# so Argo CD deploys it to prod.
+# Runs when a GitHub Release is published (e.g. v1.4.0), after approval on the "prod" environment.
+# Does NOT rebuild: promotes the image QA already built for the release commit. It adds the
+# release version as a second tag in ECR, then points the prod overlay in the manifests repo at
+# it, so Argo CD deploys it to prod.
+#
+# Needs:
+#   - repo variables AWS_REGION and AWS_ACCOUNT_ID_SHARED
+#   - repo secret MANIFESTS_DEPLOY_KEY (the same deploy key image-qa.yml uses)
+#   - a "prod" environment with a required reviewer (Settings → Environments)
+#   - the github-ecr-push role trusting this repo's "prod" environment. A job that runs in an
+#     environment logs in to AWS as that environment (sub ends in ":environment:prod"), not as
+#     the branch.
 
 name: Image promote (prod)
 
 on:
   release:
     types: [published]
-  workflow_dispatch:   # redeploy / roll back: pick a tag in "Use workflow from"
+  workflow_dispatch: # redeploy / roll back: choose a release tag under "Use workflow from"
 
 env:
-  ECR_REPOSITORY: demo-app
-  IMAGE_NAME: app
-  QA_KUSTOMIZATION: apps/demo-app/overlays/qa/kustomization.yaml
-  PROD_KUSTOMIZATION: apps/demo-app/overlays/prod/kustomization.yaml
+  ECR_REPOSITORY: demo-app                                    # ECR repository name
+  IMAGE_NAME: app                                             # image name in the Kubernetes manifests
+  MANIFESTS_REPO: scribb-byte-lab02/scribb-byte-gitops        # owner/name of the manifests repo
+  KUSTOMIZATION: apps/demo-app/overlays/prod/kustomization.yaml  # path inside the manifests repo
+  RELEASE_TAG_PREFIX: v # ECR keeps v* tags far longer than per-commit ones (terraform/artifacts)
 
 permissions:
-  id-token: write
-  contents: write
+  id-token: write # OIDC login to AWS
+  contents: read
 
 concurrency: image-prod
 
@@ -26,25 +35,24 @@ jobs:
   promote:
     if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
     runs-on: ubuntu-latest
-    environment: production
+    environment: prod
     steps:
-      # Check out main (to commit to it), with full history (to read the release commit)
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Find the image QA was running at this release
-        id: qa
+      - name: Check this runs for a release tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION: ${{ github.ref_name }}
         run: |
-          tag=$(git show "${GITHUB_SHA}:${QA_KUSTOMIZATION}" | yq '.images[] | select(.name == strenv(IMAGE_NAME)) | .newTag')
-          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
-            echo "::error::No image tag for '$IMAGE_NAME' in $QA_KUSTOMIZATION at this release."
+          if [ "$REF_TYPE" != "tag" ] || [[ "$VERSION" != "$RELEASE_TAG_PREFIX"* ]]; then
+            echo "::error::Run this for a release tag like ${RELEASE_TAG_PREFIX}1.4.0, not $REF_TYPE '$VERSION'. When running it by hand, pick the tag under 'Use workflow from'."
             exit 1
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          
-      - run: |
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history, to find which commit's image to promote
+
+      - name: Debug - show the OIDC token's sub and aud
+        run: |
           TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
           echo "$TOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | jq '{sub, aud}'
@@ -54,25 +62,94 @@ jobs:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID_SHARED }}:role/github-ecr-push
           aws-region: ${{ vars.AWS_REGION }}
 
-      - id: ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - uses: docker/setup-buildx-action@v3
+      # image-qa.yml tags every image with the commit it built. Some commits have no image of
+      # their own: those that only touch infra/, and all but the last commit of a multi-commit
+      # push. So walk back from the release commit to the nearest commit that has one, and check
+      # that no app code changed in between: prod must get exactly what QA ran.
+      - name: Find the image QA built for this release
+        id: image
+        run: |
+          digest_of() {
+            aws ecr batch-get-image --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$1" \
+              --query 'images[0].imageId.imageDigest' --output text
+          }
+          for sha in $(git rev-list --first-parent --max-count=50 "$GITHUB_SHA"); do
+            digest=$(digest_of "$sha")
+            [ "$digest" = "None" ] && continue
+            # Keep this pathspec in sync with paths-ignore in image-qa.yml.
+            if ! git diff --quiet "$sha" "$GITHUB_SHA" -- . ':(exclude)infra'; then
+              echo "::error::The newest image is for ${sha:0:7}, but app code changed after it. QA never ran the release's code: let image-qa.yml build it first."
+              exit 1
+            fi
+            echo "Promoting the image built for ${sha:0:7}: $digest"
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+            exit 0
+          done
+          echo "::error::No image in ECR for the release commit or the 50 commits before it."
+          exit 1
 
       - name: Tag the image with the release version (no rebuild)
         env:
-          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
-          QA_TAG: ${{ steps.qa.outputs.tag }}
-          VERSION: ${{ github.ref_name }}
-        run: docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE:$QA_TAG"
-
-      - name: Point prod at the release image
-        env:
-          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          SHA: ${{ steps.image.outputs.sha }}
+          DIGEST: ${{ steps.image.outputs.digest }}
           VERSION: ${{ github.ref_name }}
         run: |
-          yq -i '(.images[] | select(.name == strenv(IMAGE_NAME))) |= (.newName = strenv(IMAGE) | .newTag = strenv(VERSION))' "$PROD_KUSTOMIZATION"
+          # Tags can never be moved in this registry, so on a re-run the tag is already there.
+          existing=$(aws ecr batch-get-image --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$VERSION" \
+            --query 'images[0].imageId.imageDigest' --output text)
+          if [ "$existing" = "$DIGEST" ]; then
+            echo "$VERSION already tags this image."
+            exit 0
+          elif [ "$existing" != "None" ]; then
+            echo "::error::$VERSION already tags a different image ($existing). Publish a new version instead."
+            exit 1
+          fi
+
+          # Add the tag by storing the same manifest again under the new tag. Byte for byte the
+          # same manifest means the same digest: the very image QA ran.
+          aws ecr batch-get-image --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$SHA" \
+            --accepted-media-types \
+              application/vnd.oci.image.index.v1+json application/vnd.oci.image.manifest.v1+json \
+              application/vnd.docker.distribution.manifest.list.v2+json application/vnd.docker.distribution.manifest.v2+json \
+            --output json > "$RUNNER_TEMP/image.json"
+          jq -j '.images[0].imageManifest' "$RUNNER_TEMP/image.json" > "$RUNNER_TEMP/manifest.json"
+          tagged=$(aws ecr put-image --repository-name "$ECR_REPOSITORY" --image-tag "$VERSION" \
+            --image-manifest "file://$RUNNER_TEMP/manifest.json" \
+            --image-manifest-media-type "$(jq -r '.images[0].imageManifestMediaType' "$RUNNER_TEMP/image.json")" \
+            --query 'image.imageId.imageDigest' --output text)
+          if [ "$tagged" != "$DIGEST" ]; then
+            echo "::error::$VERSION was stored as $tagged, expected $DIGEST."
+            exit 1
+          fi
+          echo "Tagged ${SHA:0:7} as $VERSION."
+
+      - name: Check out the manifests repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MANIFESTS_REPO }}
+          ssh-key: ${{ secrets.MANIFESTS_DEPLOY_KEY }}
+          path: manifests
+
+      - name: Point prod at the release image
+        working-directory: manifests
+        env:
+          IMAGE: ${{ vars.AWS_ACCOUNT_ID_SHARED }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}
+          VERSION: ${{ github.ref_name }}
+          SHA: ${{ steps.image.outputs.sha }}
+        run: |
+          yq -i '(.images[] | select(.name == strenv(IMAGE_NAME))) |= (.newName = strenv(IMAGE) | .newTag = strenv(VERSION))' "$KUSTOMIZATION"
+          if git diff --quiet; then
+            echo "Prod already points at $VERSION."
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "prod: deploy image ${VERSION}"
-          for i in 1 2 3; do git pull --rebase && git push && break; sleep 5; done
+          git commit -am "prod: deploy ${GITHUB_REPOSITORY#*/} ${VERSION} (${SHA:0:7})"
+          # retry in case someone else pushed in the meantime
+          for i in 1 2 3; do
+            git pull --rebase && git push && exit 0
+            sleep 5
+          done
+          echo "::error::Could not push to $MANIFESTS_REPO after 3 attempts."
+          exit 1
